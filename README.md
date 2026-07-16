@@ -85,5 +85,3 @@ xvfb-run -a python3 main.py
 Feito com ☕ e código focado em conversão máxima.
 
 projeto funcionando: https://chat.whatsapp.com/KLqr9ea4MMu1wCAcVXMPQi
-
-Pronto! Se quiser que eu altere ou adicione mais algum detalhe na documentação, é só dar o grito. Missão cumprida! 🚀👨‍💻
