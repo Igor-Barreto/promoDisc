@@ -1,0 +1,6 @@
+services:
+  bot:
+    build: .
+    container_name: promo-bot-vps
+    env_file: .env
+    restart: always

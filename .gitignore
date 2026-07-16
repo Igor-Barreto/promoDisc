@@ -1,0 +1,7 @@
+/.env
+/__pycache__
+/cookies_shein.json
+/debug_ml.png
+/cookies_twitter.json
+/promocoes_enviadas.db
+/venv
