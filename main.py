@@ -9,6 +9,7 @@ import urllib.parse
 import re
 import io
 import base64
+from datetime import datetime, timedelta
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from dotenv import load_dotenv
 from PIL import Image
@@ -17,6 +18,11 @@ from discord.ext import tasks
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import TimeoutException
 import undetected_chromedriver as uc
+
+try:
+    import anthropic
+except ImportError:
+    anthropic = None
 
 load_dotenv()
 
@@ -34,6 +40,7 @@ DESCONTO_MINIMO = int(os.getenv("DESCONTO_MINIMO_PERCENTUAL", 10))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, 'promocoes_enviadas.db')
 COOKIES_PATH = os.path.join(BASE_DIR, 'cookies_twitter.json')
+DIAS_PARA_REENVIO = int(os.getenv("DIAS_PARA_REENVIO", 2))
 
 def inicializar_banco():
     conn = sqlite3.connect(DB_PATH)
@@ -41,25 +48,56 @@ def inicializar_banco():
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS enviados (
             id TEXT PRIMARY KEY,
-            data_envio TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            data_envio TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            preco REAL DEFAULT 0
         )
     ''')
+    # 🩹 Migração pra bancos antigos que já existiam sem a coluna 'preco'
+    try:
+        cursor.execute("ALTER TABLE enviados ADD COLUMN preco REAL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # coluna já existe
     conn.commit()
     conn.close()
 
-def ja_foi_enviado(identificador):
+def pode_enviar(identificador, preco_atual=0.0):
+    """Decide se uma promoção pode ser (re)enviada.
+    Regras: nunca enviada -> pode. Preço caiu em relação ao último envio -> pode.
+    Já se passaram DIAS_PARA_REENVIO dias desde o último envio e ela ainda está ativa -> pode (lembrete)."""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM enviados WHERE id = ?", (identificador,))
+    cursor.execute("SELECT data_envio, preco FROM enviados WHERE id = ?", (identificador,))
     resultado = cursor.fetchone()
     conn.close()
-    return bool(resultado)
 
-def marcar_como_enviado(identificador):
+    if not resultado:
+        return True
+
+    data_envio_str, preco_anterior = resultado
+    preco_anterior = preco_anterior or 0.0
+
+    # 💰 Achou por um preço menor? Libera na hora, não precisa esperar os dias todos.
+    if preco_atual > 0 and preco_anterior > 0 and preco_atual < (preco_anterior - 0.01):
+        return True
+
+    # ⏰ Continua ativa depois de X dias? Manda de novo como lembrete.
+    try:
+        data_envio = datetime.strptime(str(data_envio_str).split('.')[0], "%Y-%m-%d %H:%M:%S")
+        if datetime.now() - data_envio >= timedelta(days=DIAS_PARA_REENVIO):
+            return True
+    except Exception:
+        pass
+
+    return False
+
+def marcar_como_enviado(identificador, preco_atual=0.0):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     try:
-        cursor.execute("INSERT INTO enviados (id) VALUES (?)", (identificador,))
+        cursor.execute('''
+            INSERT INTO enviados (id, data_envio, preco) VALUES (?, CURRENT_TIMESTAMP, ?)
+            ON CONFLICT(id) DO UPDATE SET data_envio = CURRENT_TIMESTAMP, preco = excluded.preco
+        ''', (identificador, preco_atual))
         conn.commit()
     except sqlite3.IntegrityError:
         pass
@@ -78,14 +116,69 @@ def limpar_preco(texto):
 def otimizar_imagem(url, loja):
     if not url: return url
     loja_lower = loja.lower()
+    # 🩹 Sem espaço/pontuação pra "Mercado Livre" e "Magazine Luiza" baterem com "mercadolivre"/"magazineluiza"
+    loja_normalizada = re.sub(r'[^a-z0-9]', '', loja_lower)
+
     try:
-        if "amazon" in loja_lower: return re.sub(r'\._[a-zA-Z0-9_-]+_\.', '.', url)
-        elif "mercadolivre" in loja_lower or "ml" in loja_lower: return re.sub(r'-[A-Z]\.(jpg|webp|png)$', r'-O.\1', url)
-        elif "aliexpress" in loja_lower or "ali" in loja_lower: return re.sub(r'_[0-9]+x[0-9]+.*$', '', url)
-        elif "shopee" in loja_lower:
-            if url.endswith('_tn'): return url[:-3]
-    except: pass 
+        if "amazon" in loja_normalizada:
+            return re.sub(r'\._[a-zA-Z0-9_-]+_(?=\.[a-zA-Z]+$)', '', url)
+
+        elif "magalu" in loja_normalizada or "magazineluiza" in loja_normalizada:
+            url = re.sub(r'/[0-9]+x[0-9]+/', '/1000x1000/', url)
+            return url.replace('/sz/', '/').replace('/250/', '/1000/')
+
+        elif "mercadolivre" in loja_normalizada or loja_normalizada == "ml":
+            return re.sub(r'-[A-Z]\.(jpg|webp|png)$', r'-O.\1', url)
+
+        elif "aliexpress" in loja_normalizada or "ali" in loja_normalizada:
+            return re.sub(r'_[0-9]+x[0-9]+.*$', '', url)
+
+        elif "shopee" in loja_normalizada:
+            if url.endswith('_tn'):
+                return url[:-3]
+
+    except Exception as e:
+        pass
+
     return url
+
+# ==========================================
+# 🤖 IA - GANCHO DE TEXTO PERSONALIZADO
+# ==========================================
+_ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+_cliente_ia = None
+if anthropic and _ANTHROPIC_API_KEY:
+    try:
+        _cliente_ia = anthropic.Anthropic(api_key=_ANTHROPIC_API_KEY, timeout=8.0)
+    except Exception:
+        _cliente_ia = None
+
+FRASE_FALLBACK = "🔥 Corre que essa aqui não vai durar muito!"
+
+def gerar_gancho_ia(nome_produto, loja):
+    """Gera uma frase curta e descontraída pra abrir o anúncio (ex: ar-condicionado -> 'pra esfriar a cabeça nesse calorzão').
+    Se a IA não estiver configurada ou falhar, cai numa frase padrão — nunca trava o envio."""
+    if not _cliente_ia:
+        return FRASE_FALLBACK
+    try:
+        resposta = _cliente_ia.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=40,
+            messages=[{
+                "role": "user",
+                "content": (
+                    f"Crie UMA frase curta (no máximo 10 palavras), descontraída e em português do Brasil, "
+                    f"pra abrir o anúncio de uma promoção do produto \"{nome_produto}\" vendido na loja {loja}. "
+                    f"Pode usar 1 emoji. Não repita o nome do produto nem o preço. "
+                    f"Responda só com a frase pronta, sem aspas e sem explicações."
+                )
+            }]
+        )
+        frase = resposta.content[0].text.strip().strip('"').strip()
+        return frase if frase else FRASE_FALLBACK
+    except Exception as e:
+        print(f"⚠️ IA do gancho falhou, usando frase padrão: {e}")
+        return FRASE_FALLBACK
 
 def configurar_driver_unico(usar_perfil_wpp=False):
     options = uc.ChromeOptions()
@@ -223,7 +316,7 @@ def gerar_link_afiliado(url_original, loja):
 def coletar_kabum(driver):
     promocoes = []
     alvos_kabum = [
-        {"nome_tag": "KaBuM!", "url": "https://www.kabum.com.br/ofertas/ofertasdodia?pagina=1&limite=20&tipo=ativas"},
+        {"nome_tag": "KaBuM!", "url": "https://www.kabum.com.br/ofertas/ofertaskabum"},
         {"nome_tag": "KaBuM!", "url": "https://www.kabum.com.br/vitrine/destaques-ninja?page_number=1&page_size=60&facet_filters=&sort=-offer_products&variant=catalog"},
     ]
     for alvo in alvos_kabum:
@@ -283,7 +376,7 @@ def coletar_kabum(driver):
                             "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                             "porcentagem": percent_value,
                             "link": gerar_link_afiliado(link, "kabum"),
-                            "imagem_url": imagem,
+                            "imagem_url": otimizar_imagem(imagem, "KaBuM!"),
                             "cupom": None
                         })
                 except Exception: continue
@@ -373,7 +466,7 @@ def coletar_netshoes(driver):
                         "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                         "porcentagem": percent,
                         "link": link_aff,
-                        "imagem_url": item['img'],
+                        "imagem_url": otimizar_imagem(item['img'], "Netshoes"),
                         "cupom": item['cupom']
                     })
             except: continue
@@ -444,7 +537,7 @@ def coletar_banggood(driver):
                         "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                         "porcentagem": percent,
                         "link": link_aff,
-                        "imagem_url": item['img'],
+                        "imagem_url": otimizar_imagem(item['img'], "Banggood"),
                         "cupom": None
                     })
             except: continue
@@ -459,6 +552,7 @@ def coletar_mercadolivre(driver):
      "https://www.mercadolivre.com.br/ofertas?category=MLB1246#filter_applied=category&filter_position=4&origin=qcat",
      "https://www.mercadolivre.com.br/ofertas?container_id=MLB1298579-1&deal_ids=MLB1298579#filter_applied=container_id&filter_position=3&is_recommended_domain=false&origin=scut",
      "https://www.mercadolivre.com.br/ofertas?container_id=MLB779362-1&promotion_type=lightning#filter_applied+promotion_type&filter_position=2&is_recommended_domain=false&origin=scut",
+     "https://www.mercadolivre.com.br/ofertas?category=MLB1246&promotion_type=lightning#filter_applied=promotion_type&filter_position=3&origin=qcat",
      "https://www.mercadolivre.com.br/ofertas#nav-header"
     ]
 
@@ -523,7 +617,7 @@ def coletar_mercadolivre(driver):
                              "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                              "porcentagem": percent_value,
                              "link": gerar_link_afiliado(link, "mercadolivre"),
-                             "imagem_url": imagem,
+                             "imagem_url": otimizar_imagem(imagem, "Mercado Livre"),
                              "cupom": cupom_encontrado
                          })
                 except: continue
@@ -535,8 +629,7 @@ def coletar_amazon(driver):
     alvos_amazon = [
         {"nome_tag": "Amazon", "url": "https://www.amazon.com.br/deals"},
         {"nome_tag": "Amazon", "url": "https://www.amazon.com.br/events/ofertasmensais"},
-        {"nome_tag": "Amazon", "url": "https://www.amazon.com.br/s?rh=n%3A16754347011%2Cp_n_deal_type%3A23565493011&dc&qid=1777766648&rnid=23565491011&ref=sr_nr_p_n_deal_type_3"},
-        {"nome_tag": "Amazon", "url": "https://www.amazon.com.br/primeday?ref_=nav_cs_td_pd_dt_cr"} 
+        {"nome_tag": "Amazon", "url": "https://www.amazon.com.br/s?rh=n%3A16754347011%2Cp_n_deal_type%3A23565493011&dc&qid=1777766648&rnid=23565491011&ref=sr_nr_p_n_deal_type_3"}
     ]
 
     for alvo in alvos_amazon:
@@ -613,8 +706,8 @@ def coletar_amazon(driver):
                             "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                             "porcentagem": percent_value,
                             "link": gerar_link_afiliado(link_original, "Amazon"),
-                            "imagem_url": imagem,
-                            "cupom": cupom_encontrado 
+                            "imagem_url": otimizar_imagem(imagem, "Amazon"),
+                            "cupom": cupom_encontrado
                         })
                 except: continue
         except Exception: pass
@@ -674,7 +767,7 @@ def coletar_shopee(driver=None):
                         "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                         "porcentagem": percent,
                         "link": link_aff,
-                        "imagem_url": img_url,
+                        "imagem_url": otimizar_imagem(img_url, "Shopee"),
                         "cupom": None
                     })
             except: pass
@@ -808,7 +901,7 @@ def coletar_aliexpress(driver):
                         "novo": f"R$ {p_novo:.2f}".replace('.', ','),
                         "porcentagem": percent,
                         "link": link_aff,
-                        "imagem_url": img_final,
+                        "imagem_url": otimizar_imagem(img_final, "AliExpress"),
                         "cupom": item.get("couponCode")
                     })
                     
@@ -969,7 +1062,7 @@ def coletar_via_promobit(driver, url_promobit, nome_loja):
                     "novo": f"R$ {item['valor']:.2f}".replace('.', ','),
                     "porcentagem": 20,
                     "link": link_final_loja,
-                    "imagem_url": item['imagem'],
+                    "imagem_url": otimizar_imagem(item['imagem'], nome_loja),
                     "cupom": cupom_encontrado
                 })
                 
@@ -1280,6 +1373,9 @@ def formatar_mensagem_wpp(promo):
             )
     else:
         mensagem = f"🚨 *Oferta {promo['loja']}*\n\n"
+        gancho_ia = promo.get('gancho_ia')
+        if gancho_ia:
+            mensagem += f"_{gancho_ia}_\n\n"
         mensagem += f"🏷️ *{promo['nome']}*\n"
         mensagem += f"❌ De: ~{promo['antigo']}~\n"
         mensagem += f"✅ Por: *{promo['novo']}* ({promo['porcentagem']}% OFF!)\n\n"
@@ -1294,59 +1390,75 @@ def formatar_mensagem_wpp(promo):
     return mensagem
 
 def enviar_whatsapp(texto_promocao, imagem_url=None):
-    url_servidor = "https://promobotigor.uazapi.com" 
-    token_instancia = "ed3356c9-800f-450e-be0c-a7bfa0d6ea1c" 
-    id_grupo = "120363427958595914@g.us" 
+    url_servidor = "https://promobotigor.uazapi.com"
+    token_instancia = "ed3356c9-800f-450e-be0c-a7bfa0d6ea1c"
     headers = {"token": token_instancia, "Content-Type": "application/json"}
 
+    destinos = [
+        "120363427958595914@g.us",
+        "120363410769611518@newsletter"
+    ]
+    
     try:
-        enviou_com_foto = False
+        b64_data = None
         if imagem_url and imagem_url.startswith("http"):
             try:
                 res_img = requests.get(imagem_url, timeout=12)
                 if res_img.status_code == 200:
+                    import io, base64
+                    from PIL import Image
+                    
                     buffer = io.BytesIO()
                     img = Image.open(io.BytesIO(res_img.content))
                     if img.mode in ("RGBA", "P"): img = img.convert("RGB")
                     img.save(buffer, format="JPEG")
                     img_bytes = buffer.getvalue()
-                    
                     b64_string = base64.b64encode(img_bytes).decode('utf-8')
                     b64_data = f"data:image/jpeg;base64,{b64_string}"
+            except:
+                pass
 
-                    payload_media = {
-                        "number": id_grupo,
-                        "type": "image",
-                        "file": b64_data,
-                        "caption": texto_promocao,
-                        "text": texto_promocao
-                    }
-                    
-                    url_media = f"{url_servidor}/send/media"
-                    res = requests.post(url_media, json=payload_media, headers=headers, timeout=20)
-                    
-                    if res.status_code in [200, 201]:
-                        enviou_com_foto = True
-            except: pass
+        for id_destino in destinos:
+            enviou_com_foto = False
 
-        if not enviou_com_foto:
-            payload_text = {"number": id_grupo, "text": texto_promocao}
-            url_texto = f"{url_servidor}/send/text"
-            res = requests.post(url_texto, json=payload_text, headers=headers, timeout=15)
-            if res.status_code not in [200, 201]: return False
+            if b64_data:
+                payload_media = {
+                    "number": id_destino,
+                    "type": "image",
+                    "file": b64_data,
+                    "caption": texto_promocao,
+                    "text": texto_promocao
+                }
+                url_media = f"{url_servidor}/send/media"
+                res = requests.post(url_media, json=payload_media, headers=headers, timeout=20)
+                
+                if res.status_code in [200, 201]:
+                    enviou_com_foto = True
+            
+            if not enviou_com_foto:
+                payload_text = {"number": id_destino, "text": texto_promocao}
+                url_texto = f"{url_servidor}/send/text"
+                requests.post(url_texto, json=payload_text, headers=headers, timeout=15)
+                
         return True
-    except: return False
+    except:
+        return False
 
 def enviar_mensagem_convite():
     url_servidor = "https://promobotigor.uazapi.com" 
     token_instancia = "ed3356c9-800f-450e-be0c-a7bfa0d6ea1c"
-    id_grupo = "120363427958595914@g.us" 
+    
+    destinos = [
+        "120363427958595914@g.us",
+        "120363410769611518@newsletter"
+    ]
     
     texto_convite = (
         "🚀 *AJUDE O NOSSO GRUPO A CRESCER!*\n\n"
         "Está curtindo as promoções e economizando muito nas compras? "
-        "Compartilhe o nosso grupo com seus amigos e familiares para eles não perderem esses achados também!\n\n"
+        "Compartilhe o nosso grupo e nosso canal com seus amigos e familiares para eles não perderem esses achados também!\n\n"
         "👉 *Link do Grupo:* https://chat.whatsapp.com/KLqr9ea4MMu1wCAcVXMPQi\n\n"
+        "👉 *Link do Canal:* https://whatsapp.com/channel/0029Vb8fFxKLSmbU1tYdvO2f\n\n"
         "Quanto mais gente no grupo, mais ofertas exclusivas e cupons secretos nós conseguimos trazer! 🔥"
     )
     
@@ -1354,25 +1466,38 @@ def enviar_mensagem_convite():
     caminho_imagem = "convite.png" 
 
     try:
+        b64_data = None
         if os.path.exists(caminho_imagem):
             with open(caminho_imagem, "rb") as image_file:
                 img_bytes = image_file.read()
                 b64_string = base64.b64encode(img_bytes).decode('utf-8')
                 b64_data = f"data:image/png;base64,{b64_string}"
 
-            payload_media = {
-                "number": id_grupo,
-                "type": "image",
-                "file": b64_data,
-                "caption": texto_convite,
-                "text": texto_convite
-            }
-            res = requests.post(f"{url_servidor}/send/media", json=payload_media, headers=headers, timeout=20)
-            if res.status_code not in [200, 201]:
-                requests.post(f"{url_servidor}/send/text", json={"number": id_grupo, "text": texto_convite}, headers=headers, timeout=15)
-        else:
-            requests.post(f"{url_servidor}/send/text", json={"number": id_grupo, "text": texto_convite}, headers=headers, timeout=15)
-    except: pass
+        for id_destino in destinos:
+            enviou_com_foto = False
+            
+            if b64_data:
+                payload_media = {
+                    "number": id_destino,
+                    "type": "image",
+                    "file": b64_data,
+                    "caption": texto_convite,
+                    "text": texto_convite
+                }
+                res = requests.post(f"{url_servidor}/send/media", json=payload_media, headers=headers, timeout=20)
+                
+                if res.status_code in [200, 201]:
+                    enviou_com_foto = True
+            
+            if not enviou_com_foto:
+                payload_text = {
+                    "number": id_destino,
+                    "text": texto_convite
+                }
+                requests.post(f"{url_servidor}/send/text", json=payload_text, headers=headers, timeout=15)
+                
+    except: 
+        pass
 
 async def enviar_telegram(loja, nome, antigo, novo, porcentagem, link, imagem_url, cupom=None, **kwargs):
     if not TOKEN_TELEGRAM or not CHAT_ID: return
@@ -1400,9 +1525,11 @@ async def enviar_telegram(loja, nome, antigo, novo, porcentagem, link, imagem_ur
                 f"🚀 <b>Mais ofertas e cupons:</b> https://chat.whatsapp.com/KLqr9ea4MMu1wCAcVXMPQi"
             )
     else:
-        texto = (
-            f"#anuncio\n\n"
-            f"🚨 <b>Oferta {loja}</b>\n\n"
+        gancho_ia = kwargs.get("gancho_ia")
+        texto = f"#anuncio\n\n🚨 <b>Oferta {loja}</b>\n\n"
+        if gancho_ia:
+            texto += f"<i>{gancho_ia}</i>\n\n"
+        texto += (
             f"🏷️ <b>{nome}</b>\n"
             f"❌ De: <s>{antigo}</s>\n"
             f"✅ Por: <b>{novo}</b> ({porcentagem}% OFF!)\n"
@@ -1457,7 +1584,11 @@ async def enviar_discord_embed(canal, loja, nome, antigo, novo, porcentagem, lin
             "image": {"url": imagem_url} if imagem_url else {}
         }
     else:
-        descricao = f"🏷️ **{nome[:100]}...**\n❌ De: ~~{antigo}~~\n✅ Por: **{novo}** ({porcentagem}% OFF!)\n"
+        gancho_ia = kwargs.get("gancho_ia")
+        descricao = ""
+        if gancho_ia:
+            descricao += f"*{gancho_ia}*\n\n"
+        descricao += f"🏷️ **{nome[:100]}...**\n❌ De: ~~{antigo}~~\n✅ Por: **{novo}** ({porcentagem}% OFF!)\n"
         if cupom and cupom != "Ver na página!":
             descricao += f"\n🎟️ Use o cupom: `{cupom}`\n"
             
@@ -1577,10 +1708,17 @@ class PromoBot(discord.Client):
                     identificador = f"CUPOM-{promocao['loja']}-{id_titulo}"
                 else:
                     identificador = extrair_identificador(promocao["link"])
-        
-                if not ja_foi_enviado(identificador):
+
+                preco_atual = limpar_preco(promocao.get("novo", "0"))
+
+                if pode_enviar(identificador, preco_atual):
                     try:
                         print(f"📡 Processando ({i}/{len(promocoes)}): {promocao['nome'][:30]}...")
+
+                        # 🤖 Gera o gancho personalizado da IA antes de disparar pras plataformas
+                        if not promocao.get("is_cupom_puro"):
+                            promocao["gancho_ia"] = await asyncio.to_thread(gerar_gancho_ia, promocao["nome"], promocao["loja"])
+
                         await enviar_discord_embed(canal=DISCORD_CHANNEL_ID, **promocao)
                         await asyncio.sleep(1.5)
                         await enviar_discord_embed(canal=DISCORD_CHANNEL_ID_RAFAEL, **promocao)
@@ -1592,7 +1730,7 @@ class PromoBot(discord.Client):
                         )
                         await enviar_telegram(**promocao)
                         promocoes_novas_whatsapp.append(promocao)
-                        marcar_como_enviado(identificador)
+                        marcar_como_enviado(identificador, preco_atual)
                         await asyncio.sleep(4)
                     except Exception as e: print(f"⚠️ Erro ao processar oferta: {e}")
                         
