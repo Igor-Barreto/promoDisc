@@ -49,7 +49,6 @@ Snippet de código
 # Tokens dos Bots
 DISCORD_BOT_TOKEN=seu_token_discord
 DISCORD_CHANNEL_ID=id_do_canal_principal
-DISCORD_CHANNEL_ID_RAFAEL=id_do_canal_secundario
 TOKEN_TELEGRAM=seu_token_bot_telegram
 CHAT_ID=id_do_chat_telegram
 
@@ -59,10 +58,10 @@ DESCONTO_MINIMO_PERCENTUAL=10
 LINK_GRUPO_TELEGRAM=[https://t.me/seu_grupo](https://t.me/seu_grupo)
 
 # Tags de Afiliado (Crucial para as comissões)
-AMAZON_TAG=littleigor05-20
-MAGALU_ID=magazinelittleigor
+AMAZON_TAG=sua_tag
+MAGALU_ID=seu_id
 AWIN_AFFILIATE_ID=seu_id_awin
-AWIN_KABUM_MID=17729
+AWIN_KABUM_MID=seu_id
 SHOPEE_APP_ID=seu_app_id
 SHOPEE_APP_SECRET=seu_app_secret
 BANGGOOD_AFFILIATE_ID=seu_id_banggood
@@ -85,5 +84,4 @@ rm promocoes_enviadas.db
 xvfb-run -a python3 main.py
 Feito com ☕ e código focado em conversão máxima.
 
-
-Pronto! Se quiser que eu altere ou adicione mais algum detalhe na documentação, é só dar o grito. Missão cumprida! 🚀👨‍💻
+projeto funcionando: https://chat.whatsapp.com/KLqr9ea4MMu1wCAcVXMPQi
